@@ -265,7 +265,7 @@
     const [title, navActive, kind, html] = entry;
     const apply = () => {
       document.title = title;
-      document.body.className = cfg.bodyClassForKind ? cfg.bodyClassForKind(kind) : (kind === 'artwork' ? 'page-artwork' : '');
+      document.body.className = cfg.bodyClassForKind ? cfg.bodyClassForKind(kind, path) : (kind === 'artwork' ? 'page-artwork' : '');
       updateNav(navActive);
       const canon = document.querySelector('link[rel="canonical"]');
       if (canon) canon.href = (cfg.canonicalOrigin || location.origin) + (path === '/' ? '/' : path);
