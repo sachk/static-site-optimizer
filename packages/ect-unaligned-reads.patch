@@ -1,0 +1,50 @@
+--- a/LzFind.c
++++ b/LzFind.c
+@@ -8,6 +8,20 @@
+ #include "LzFind.h"
+ #include "zopfli/util.h"
+ #include "zopfli/match.h"
++
++/* Input positions are byte-aligned, not uint32/uint64-aligned. memcpy keeps
++   these loads defined when GCC vectorizes the RLE scan. */
++static unsigned Read32(const void *p) {
++  unsigned value;
++  memcpy(&value, p, sizeof(value));
++  return value;
++}
++
++static uint64_t Read64(const void *p) {
++  uint64_t value;
++  memcpy(&value, p, sizeof(value));
++  return value;
++}
+ 
+ void MatchFinder_Free(CMatchFinder *p)
+ {
+@@ -173,7 +187,7 @@
+     len0 = rle_len;
+   }
+   unsigned char ref_byte = *cur;
+-  unsigned starter = *(unsigned*)(cur - 1);
++  unsigned starter = Read32(cur - 1);
+   uint64_t starter_full = (uint64_t)starter + (((uint64_t)starter) << 32);
+ 
+   const unsigned char* min = pos > 65535 ? cur - 32767 : cur - (pos - 32768);
+@@ -229,7 +243,7 @@
+     const unsigned char* _min = min;
+     unsigned cnt = 0;
+     if (_min < pb - (rle_len - len)) {_min = pb - (rle_len - len);}
+-    while (rle_pos > _min && *(uint64_t*)(rle_pos - 8) == starter_full) {rle_pos-=8; cnt+=8;}
++    while (rle_pos > _min && Read64(rle_pos - 8) == starter_full) {rle_pos-=8; cnt+=8;}
+     if (cnt) {
+       if (cnt + len > rle_len - 1) {cnt = rle_len - 1 - len;}
+       curMatch_rle -= cnt;
+@@ -314,7 +328,7 @@
+ 
+ #ifdef __SSE4_2__
+ #include "nmmintrin.h"
+-#define HASH(cur) unsigned v = 0xffffff & *(const unsigned*)cur; UInt32 hashValue = _mm_crc32_u32(0, v) & LZFIND_HASH_MASK;
++#define HASH(cur) unsigned v = 0xffffff & Read32(cur); UInt32 hashValue = _mm_crc32_u32(0, v) & LZFIND_HASH_MASK;
+ #else
+ #define HASH(cur) UInt32 hashValue = ((cur[2] | ((UInt32)cur[0] << 8)) ^ crc[cur[1]]) & LZFIND_HASH_MASK;
+ #endif

@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Content-hashed static asset emission, SHA-256 deduplication, and manifest generation."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import mimetypes
+from pathlib import Path
+
+from .compress import compress_representations
+
+COMPRESSIBLE_TYPES = {
+    "text/html",
+    "text/css",
+    "text/plain",
+    "text/xml",
+    "application/javascript",
+    "text/javascript",
+    "application/json",
+    "application/xml",
+    "image/svg+xml",
+}
+
+EXTRA_MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".xml": "application/xml; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".woff2": "font/woff2",
+    ".avif": "image/avif",
+    ".webp": "image/webp",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
+}
+
+
+def content_type_for(path: Path) -> str:
+    ext = path.suffix.lower()
+    if ext in EXTRA_MIME:
+        return EXTRA_MIME[ext]
+    guessed, _ = mimetypes.guess_type(str(path))
+    return guessed or "application/octet-stream"
+
+
+def is_compressible(content_type: str) -> bool:
+    base = content_type.split(";", 1)[0].strip().lower()
+    return base in COMPRESSIBLE_TYPES
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def short_hash(data: bytes, length: int = 10) -> str:
+    return sha256_bytes(data)[:length]
+
+
+class AssetStore:
+    """Content-addressed asset writer that deduplicates identical payloads."""
+
+    def __init__(self, dist_dir: Path, prefix: str = "assets"):
+        self.dist_dir = dist_dir
+        self.prefix = prefix.strip("/")
+        self._by_hash: dict[str, str] = {}
+
+    def put(self, stem: str, ext: str, data: bytes) -> str:
+        """Write data once under /<prefix>/<stem>.<hash><ext>; return its URL path."""
+        digest = sha256_bytes(data)
+        if digest in self._by_hash:
+            return self._by_hash[digest]
+        ext = ext if ext.startswith(".") else f".{ext}"
+        rel = f"{self.prefix}/{stem}.{digest[:10]}{ext}" if self.prefix else f"{stem}.{digest[:10]}{ext}"
+        dest = self.dist_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        url = "/" + rel
+        self._by_hash[digest] = url
+        return url
+
+
+def build_compressed_manifest(
+    dist_dir: Path,
+    *,
+    work: Path | None = None,
+    include_zstd: bool = False,
+    gzip_iterations: int = 1000,
+    min_compress_bytes: int = 256,
+    immutable_prefixes: tuple[str, ...] = ("/assets/", "/img/", "/fonts/"),
+) -> dict:
+    """Pre-compress all compressible files under dist_dir and emit manifest.json.
+
+    Writes `.br`, `.gz` (and optional `.zst`) sidecars when strictly smaller than
+    identity, and records exact SHA-256 ETags and Cache-Control policies per route.
+    """
+    entries: dict[str, dict] = {}
+    for file_path in sorted(dist_dir.rglob("*")):
+        if not file_path.is_file():
+            continue
+        if file_path.suffix in (".br", ".gz", ".zst") or file_path.name == "manifest.json":
+            continue
+        rel = "/" + file_path.relative_to(dist_dir).as_posix()
+        payload = file_path.read_bytes()
+        ctype = content_type_for(file_path)
+        immutable = any(rel.startswith(p) for p in immutable_prefixes)
+        cache_control = (
+            "public, max-age=31536000, immutable, no-transform"
+            if immutable
+            else "public, max-age=300, must-revalidate, no-transform"
+        )
+        entry: dict = {
+            "path": rel,
+            "contentType": ctype,
+            "cacheControl": cache_control,
+            "immutable": immutable,
+            "representations": {
+                "identity": {
+                    "file": rel.lstrip("/"),
+                    "bytes": len(payload),
+                    "etag": f'"sha256-{sha256_bytes(payload)}"',
+                }
+            },
+        }
+        if is_compressible(ctype) and len(payload) >= min_compress_bytes:
+            reps, _ = compress_representations(
+                payload,
+                work=work,
+                include_zstd=include_zstd,
+                gzip_iterations=gzip_iterations,
+            )
+            for enc, suffix in (("br", ".br"), ("gzip", ".gz"), ("zstd", ".zst")):
+                if enc in reps and len(reps[enc]) < len(payload):
+                    sidecar = file_path.with_name(file_path.name + suffix)
+                    sidecar.write_bytes(reps[enc])
+                    entry["representations"][enc] = {
+                        "file": sidecar.relative_to(dist_dir).as_posix(),
+                        "bytes": len(reps[enc]),
+                        "etag": f'"sha256-{sha256_bytes(reps[enc])}"',
+                    }
+        entries[rel] = entry
+    manifest = {"schemaVersion": 1, "routes": entries}
+    (dist_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    return manifest

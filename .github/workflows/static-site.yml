@@ -1,0 +1,229 @@
+name: Reusable static-site build, verification and deployment
+
+on:
+  workflow_call:
+    inputs:
+      artifact_name:
+        description: Artifact name for built dist outputs
+        type: string
+        default: website-dist
+      build_command:
+        description: Build command executed from repository root
+        type: string
+        default: ./build.sh
+      unit_test_command:
+        description: Optional unit test command executed inside nix develop
+        type: string
+        default: ""
+      verify_rendering_command:
+        description: Optional 3-engine rendering verification command inside nix develop
+        type: string
+        default: ""
+      dist_paths:
+        description: Newline-separated paths to upload in the primary dist artifact
+        type: string
+        default: dist/
+      evidence_paths:
+        description: Newline-separated build evidence paths to upload
+        type: string
+        default: |
+          .build/*.json
+          .build/*.png
+      enable_cloudflare:
+        description: Build and smoke-test Cloudflare Worker under edge/cloudflare
+        type: boolean
+        default: true
+      cloudflare_dir:
+        description: Path to Cloudflare Worker project
+        type: string
+        default: edge/cloudflare
+      smoke_command:
+        description: Command template to smoke-test a local HTTP origin (receives URL as last arg)
+        type: string
+        default: python3 scripts/smoke_http.py
+      enable_fastly:
+        description: Build and smoke-test Fastly Compute service under edge/fastly
+        type: boolean
+        default: false
+      fastly_dir:
+        description: Path to Fastly Compute project
+        type: string
+        default: edge/fastly
+      fastly_package_path:
+        description: Path to built Fastly package tarball
+        type: string
+        default: edge/fastly/pkg/website.tar.gz
+      deploy_requested:
+        description: Set true when the caller wants gated deployments on main
+        type: boolean
+        default: false
+    secrets:
+      CLOUDFLARE_API_TOKEN:
+        required: false
+      FASTLY_API_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  website:
+    name: Build and verify static website
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.0.2
+        with:
+          submodules: recursive
+      - uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
+      - name: Build static site
+        run: ${{ inputs.build_command }}
+      - name: Run site unit tests
+        if: ${{ inputs.unit_test_command != '' }}
+        run: nix develop --command bash -euo pipefail -c "${{ inputs.unit_test_command }}"
+      - name: Verify rendering across browser engines
+        if: ${{ inputs.verify_rendering_command != '' }}
+        env:
+          DEBUG: pw:browser
+        run: nix develop --command bash -euo pipefail -c "${{ inputs.verify_rendering_command }}"
+      - name: Upload built dist artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.0
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ inputs.dist_paths }}
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload build evidence
+        if: ${{ !cancelled() && inputs.evidence_paths != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.0
+        with:
+          name: build-evidence
+          path: ${{ inputs.evidence_paths }}
+          include-hidden-files: true
+          if-no-files-found: warn
+
+  cloudflare:
+    name: Package and smoke-test Cloudflare Worker
+    needs: website
+    if: ${{ inputs.enable_cloudflare }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.0.2
+        with:
+          submodules: recursive
+      - uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: dist
+      - name: Install locked Wrangler dependencies
+        run: nix develop --command npm ci --prefix "${{ inputs.cloudflare_dir }}"
+      - name: Run Worker protocol unit tests
+        run: nix develop --command npm test --prefix "${{ inputs.cloudflare_dir }}"
+      - name: Bundle Worker without deploying
+        run: nix develop --command npm run build --prefix "${{ inputs.cloudflare_dir }}"
+      - name: Exercise local Workerd runtime
+        if: ${{ inputs.smoke_command != '' }}
+        run: |
+          nix develop --command npm run dev --prefix "${{ inputs.cloudflare_dir }}" -- --ip 127.0.0.1 --port 8787 >"$RUNNER_TEMP/cloudflare.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          if ! nix develop --command ${{ inputs.smoke_command }} http://127.0.0.1:8787; then
+            cat "$RUNNER_TEMP/cloudflare.log"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.0
+        with:
+          name: cloudflare-worker
+          path: ${{ inputs.cloudflare_dir }}/build/
+          if-no-files-found: error
+
+  fastly:
+    name: Package and smoke-test Fastly Compute service
+    needs: website
+    if: ${{ inputs.enable_fastly }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.0.2
+        with:
+          submodules: recursive
+      - uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: dist
+      - name: Check Rust HTTP negotiation boundaries
+        run: |
+          nix develop --command rustc --edition=2021 --test "${{ inputs.fastly_dir }}/src/protocol.rs" -o "$RUNNER_TEMP/fastly-protocol"
+          "$RUNNER_TEMP/fastly-protocol"
+      - name: Build locked Rust Wasm package
+        working-directory: ${{ inputs.fastly_dir }}
+        run: nix develop "$GITHUB_WORKSPACE" --command fastly compute build --non-interactive
+      - name: Exercise compiled Fastly service
+        if: ${{ inputs.smoke_command != '' }}
+        run: |
+          nix develop --command viceroy --addr 127.0.0.1:7676 -C "${{ inputs.fastly_dir }}/fastly.toml" "${{ inputs.fastly_dir }}/bin/main.wasm" >"$RUNNER_TEMP/fastly.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          if ! nix develop --command ${{ inputs.smoke_command }} http://127.0.0.1:7676; then
+            cat "$RUNNER_TEMP/fastly.log"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.0
+        with:
+          name: fastly-compute
+          path: ${{ inputs.fastly_package_path }}
+          if-no-files-found: error
+          compression-level: 0
+
+  deploy-cloudflare:
+    name: Deploy Cloudflare (explicit opt-in)
+    needs: [website, cloudflare]
+    if: ${{ inputs.enable_cloudflare && inputs.deploy_requested && vars.ENABLE_DEPLOYMENTS == 'true' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    environment: cloudflare
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.0.2
+        with:
+          submodules: recursive
+      - uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: dist
+      - name: Install locked Wrangler dependencies
+        run: nix develop --command npm ci --prefix "${{ inputs.cloudflare_dir }}"
+      - name: Deploy Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          test -n "$CLOUDFLARE_API_TOKEN" && test -n "$CLOUDFLARE_ACCOUNT_ID"
+          nix develop --command npm run deploy --prefix "${{ inputs.cloudflare_dir }}"
+
+  deploy-fastly:
+    name: Deploy Fastly (explicit opt-in)
+    needs: [website, fastly]
+    if: ${{ inputs.enable_fastly && inputs.deploy_requested && vars.ENABLE_DEPLOYMENTS == 'true' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    environment: fastly
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.0.2
+        with:
+          submodules: recursive
+      - uses: cachix/install-nix-action@b85815f71a6de0ddee80b8a80a98d43f4bcc66c7 # v31
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: fastly-compute
+          path: ${{ inputs.fastly_dir }}/pkg
+      - name: Deploy prebuilt Fastly package
+        working-directory: ${{ inputs.fastly_dir }}
+        env:
+          FASTLY_API_TOKEN: ${{ secrets.FASTLY_API_TOKEN }}
+          FASTLY_SERVICE_ID: ${{ vars.FASTLY_SERVICE_ID }}
+        run: |
+          test -n "$FASTLY_API_TOKEN" && test -n "$FASTLY_SERVICE_ID"
+          nix develop "$GITHUB_WORKSPACE" --command fastly compute deploy --package "$GITHUB_WORKSPACE/${{ inputs.fastly_package_path }}" --service-id "$FASTLY_SERVICE_ID" --non-interactive
