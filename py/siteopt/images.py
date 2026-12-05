@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Responsive image pipeline (AVIF, WebP, optimized JPEG) with SHA-256 deduplication.
+"""Responsive image pipeline (AVIF, WebP, MozJPEG) with SSIMULACRA2 perceptual targeting.
 
 Preserves sRGB color accuracy (converting embedded ICC profiles to sRGB before
-stripping metadata), retains intrinsic aspect ratios, generates tiny inline
-dominant-color/blur placeholders, and caches derivatives by content digest so
-incremental builds stay fast.
+stripping EXIF), retains intrinsic aspect ratios, generates dominant-color
+placeholders, and supports per-width SSIMULACRA2 binary-search targeting (the
+still-image equivalent of VMAF) so every photograph hits consistent perceptual
+fidelity at minimal byte size.
 """
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import io
 import json
@@ -48,16 +48,31 @@ def _normalize_srgb(img: Image.Image) -> Image.Image:
     return img
 
 
-def _encode_avif(src_png: Path, out_avif: Path, *, quality: int = 72, speed: int = 6) -> bool:
+def _ssimulacra2(ref_png: Path, dist_png: Path) -> float | None:
+    if not shutil.which("ssimulacra2"):
+        return None
+    res = subprocess.run(
+        ["ssimulacra2", str(ref_png), str(dist_png)],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return None
+    try:
+        return float(res.stdout.strip().splitlines()[-1])
+    except ValueError:
+        return None
+
+
+def _encode_avif_once(src_png: Path, out_avif: Path, *, quality: int, speed: int) -> bool:
     if not shutil.which("avifenc"):
         return False
-    # avifenc uses --qcolor 0..100 (higher is better) in libavif 1.x
     cmd = [
         "avifenc",
         "-s", str(speed),
         "-q", str(quality),
-        "--yuv", "444" if quality >= 78 else "420",
-        "-j", "all",
+        "--yuv", "420",
+        "-j", "2",
         str(src_png),
         str(out_avif),
     ]
@@ -65,9 +80,75 @@ def _encode_avif(src_png: Path, out_avif: Path, *, quality: int = 72, speed: int
     return res.returncode == 0 and out_avif.exists() and out_avif.stat().st_size > 0
 
 
-def _encode_webp(src_png: Path, out_webp: Path, *, quality: int = 84) -> bool:
+def _encode_avif(
+    src_png: Path,
+    out_avif: Path,
+    *,
+    quality: int = 64,
+    speed: int = 6,
+    target_ssim2: float | None = None,
+    q_min: int = 44,
+    q_max: int = 74,
+) -> tuple[bool, float | None, int]:
+    """Encode AVIF either at fixed quality or binary-searching to a target SSIMULACRA2 score."""
+    if not shutil.which("avifenc"):
+        return False, None, quality
+    if target_ssim2 is None or not shutil.which("ssimulacra2") or not shutil.which("avifdec"):
+        ok = _encode_avif_once(src_png, out_avif, quality=quality, speed=speed)
+        return ok, None, quality
+
+    lo, hi = q_min, q_max
+    best_q = hi
+    best_score = None
+    best_bytes = None
+    tmp_avif = out_avif.with_suffix(".probe.avif")
+    tmp_dec = out_avif.with_suffix(".probe.png")
+    try:
+        # 4 iterations narrow [44..74] to <=2 quality steps — fast and accurate.
+        for _ in range(4):
+            mid = (lo + hi) // 2
+            if not _encode_avif_once(src_png, tmp_avif, quality=mid, speed=speed):
+                break
+            dec = subprocess.run(
+                ["avifdec", "-j", "2", str(tmp_avif), str(tmp_dec)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if dec.returncode != 0:
+                break
+            score = _ssimulacra2(src_png, tmp_dec)
+            if score is None:
+                break
+            if score >= target_ssim2:
+                best_q = mid
+                best_score = score
+                best_bytes = tmp_avif.read_bytes()
+                hi = mid - 1
+            else:
+                if best_bytes is None or score > (best_score or -1):
+                    best_q = mid
+                    best_score = score
+                    best_bytes = tmp_avif.read_bytes()
+                lo = mid + 1
+            if lo > hi:
+                break
+        if best_bytes is not None:
+            out_avif.write_bytes(best_bytes)
+            return True, round(best_score, 2) if best_score is not None else None, best_q
+    finally:
+        tmp_avif.unlink(missing_ok=True)
+        tmp_dec.unlink(missing_ok=True)
+
+    ok = _encode_avif_once(src_png, out_avif, quality=quality, speed=speed)
+    return ok, None, quality
+
+
+def _encode_webp(src_png: Path, out_webp: Path, *, quality: int = 80) -> bool:
     if shutil.which("cwebp"):
-        cmd = ["cwebp", "-quiet", "-m", "6", "-q", str(quality), str(src_png), "-o", str(out_webp)]
+        cmd = [
+            "cwebp", "-quiet", "-m", "6", "-sharp_yuv",
+            "-q", str(quality), str(src_png), "-o", str(out_webp),
+        ]
         res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if res.returncode == 0 and out_webp.exists():
             return True
@@ -76,7 +157,7 @@ def _encode_webp(src_png: Path, out_webp: Path, *, quality: int = 84) -> bool:
     return True
 
 
-def _encode_jpeg(img: Image.Image, out_jpg: Path, *, quality: int = 85) -> bool:
+def _encode_jpeg(img: Image.Image, out_jpg: Path, *, quality: int = 82) -> bool:
     rgb = img.convert("RGB")
     if shutil.which("cjpeg"):
         buf = io.BytesIO()
@@ -105,25 +186,34 @@ def process_image(
     out_dir: Path,
     *,
     cache_dir: Path | None = None,
-    widths: tuple[int, ...] = (400, 800, 1200, 1800),
+    widths: tuple[int, ...] = (360, 720, 1400),
     max_width: int | None = None,
     formats: tuple[str, ...] = ("avif", "webp", "jpg"),
-    avif_quality: int = 74,
-    webp_quality: int = 84,
-    jpeg_quality: int = 86,
+    avif_quality: int = 64,
+    webp_quality: int = 80,
+    jpeg_quality: int = 82,
     avif_speed: int = 6,
+    target_ssimulacra2: float | dict[int, float] | None = None,
+    jpeg_max_width: int | None = None,
     url_prefix: str = "/img",
 ) -> dict:
-    """Generate content-hashed responsive variants for one image, with caching."""
+    """Generate content-hashed responsive variants for one image, with disk caching."""
     src_hash = _sha256_file(source)[:12]
-    key = f"{src_hash}-w{'_'.join(map(str, widths))}-m{max_width}-a{avif_quality}-p{webp_quality}-j{jpeg_quality}"
+    ssim_tag = (
+        "_".join(f"{k}:{v}" for k, v in sorted(target_ssimulacra2.items()))
+        if isinstance(target_ssimulacra2, dict)
+        else str(target_ssimulacra2)
+    )
+    key = (
+        f"{src_hash}-w{'_'.join(map(str, widths))}-m{max_width}"
+        f"-s2_{ssim_tag}-a{avif_quality}-p{webp_quality}-j{jpeg_quality}-jm{jpeg_max_width}"
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
     if cache_dir is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
         meta_cache = cache_dir / f"{key}.json"
         if meta_cache.exists():
             meta = json.loads(meta_cache.read_text())
-            # Ensure output files exist in out_dir
             all_ok = True
             for fmt_list in meta["variants"].values():
                 for item in fmt_list:
@@ -153,17 +243,37 @@ def process_image(
             tmp_png = work_dir / f".tmp-{key}-{tw}.png"
             resized.save(tmp_png, format="PNG", compress_level=1)
             try:
+                if isinstance(target_ssimulacra2, dict):
+                    # Pick exact width target or nearest configured threshold
+                    ssim_target = target_ssimulacra2.get(tw)
+                    if ssim_target is None and target_ssimulacra2:
+                        nearest = min(target_ssimulacra2, key=lambda k: abs(k - tw))
+                        ssim_target = target_ssimulacra2[nearest]
+                else:
+                    ssim_target = target_ssimulacra2
+
                 for fmt in formats:
-                    fname = f"{src_hash}-{tw}w.{fmt}"
-                    target = work_dir / fname
+                    if fmt == "jpg" and jpeg_max_width and tw > jpeg_max_width and variants["jpg"]:
+                        continue
+                    tmp_out = work_dir / f".tmp-{key}-{tw}.{fmt}"
                     ok = False
+                    extra = {}
                     if fmt == "avif":
-                        ok = _encode_avif(tmp_png, target, quality=avif_quality, speed=avif_speed)
+                        ok, sc, chosen_q = _encode_avif(
+                            tmp_png, tmp_out, quality=avif_quality, speed=avif_speed, target_ssim2=ssim_target
+                        )
+                        extra["q"] = chosen_q
+                        if sc is not None:
+                            extra["ssimulacra2"] = sc
                     elif fmt == "webp":
-                        ok = _encode_webp(tmp_png, target, quality=webp_quality)
+                        ok = _encode_webp(tmp_png, tmp_out, quality=webp_quality)
                     elif fmt == "jpg":
-                        ok = _encode_jpeg(resized, target, quality=jpeg_quality)
-                    if ok and target.exists():
+                        ok = _encode_jpeg(resized, tmp_out, quality=jpeg_quality)
+                    if ok and tmp_out.exists():
+                        out_hash = _sha256_file(tmp_out)[:12]
+                        fname = f"{out_hash}-{tw}w.{fmt}"
+                        target = work_dir / fname
+                        tmp_out.replace(target)
                         if work_dir != out_dir:
                             shutil.copy2(target, out_dir / fname)
                         variants[fmt].append({
@@ -172,11 +282,13 @@ def process_image(
                             "filename": fname,
                             "url": f"{url_prefix.rstrip('/')}/{fname}",
                             "bytes": target.stat().st_size,
+                            **extra,
                         })
+                    else:
+                        tmp_out.unlink(missing_ok=True)
             finally:
                 tmp_png.unlink(missing_ok=True)
 
-    # Drop empty format lists (e.g. if avifenc is unavailable)
     variants = {fmt: items for fmt, items in variants.items() if items}
     meta = {
         "sha256": src_hash,

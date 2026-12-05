@@ -364,3 +364,78 @@ def measure_browser_performance(
         },
         "samples": samples,
     }
+
+
+def warm_urls_globalping(
+    host: str,
+    paths: list[str],
+    *,
+    locations: list[str] = ("Sydney", "Melbourne"),
+    cli: str = "globalping",
+    encoding: str = DEFAULT_ENCODING,
+    protocol: str = "HTTP2",
+    max_tests: int = 200,
+) -> dict:
+    """Quota-guarded regional edge-cache warmer using Globalping HTTP GET probes.
+
+    Each URL × location consumes 1 test from Globalping's free allowance
+    (500/hr authenticated, 250/hr unauthenticated). Stops cleanly before
+    exceeding max_tests or available free quota.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    tmp_quota = Path("/tmp/siteopt-warm-quota.txt")
+    available = globalping_quota(cli, tmp_quota)
+    budget = min(available, max_tests)
+    per_url = len(locations)
+    max_urls = budget // max(per_url, 1)
+    selected = list(paths)[:max_urls]
+    print(f"Warming {len(selected)}/{len(paths)} URLs on {host} across {locations} ({len(selected)*per_url}/{available} free tests)", flush=True)
+
+    loc_arg = ",".join(locations)
+    warmed = 0
+    hits = 0
+    misses = 0
+    errors = 0
+
+    def warm_one(path: str):
+        cmd = [
+            cli, "http", host, "--from", loc_arg, "--limit", str(len(locations)),
+            "--method", "GET", "--protocol", protocol, "--port", "443",
+            "--path", path, "--header", f"Accept-Encoding: {encoding}",
+            "--json", "--ci",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if proc.returncode != 0:
+            return path, "error", []
+        data = json.loads(proc.stdout)
+        statuses = [
+            (r["probe"].get("city"), (r["result"].get("headers") or {}).get("cf-cache-status"), r["result"].get("statusCode"))
+            for r in data.get("results", [])
+        ]
+        return path, "ok", statuses
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for path, st, statuses in pool.map(warm_one, selected):
+            if st != "ok":
+                errors += 1
+                continue
+            warmed += 1
+            for _, cs, _ in statuses:
+                if cs == "HIT":
+                    hits += 1
+                elif cs:
+                    misses += 1
+
+    remaining = globalping_quota(cli, tmp_quota)
+    summary = {
+        "host": host,
+        "locations": list(locations),
+        "urlsWarmed": warmed,
+        "hitsObserved": hits,
+        "missesPopulated": misses,
+        "errors": errors,
+        "freeRemaining": remaining,
+    }
+    print(f"Warm complete: {warmed} URLs ({misses} newly populated, {hits} already HIT, {errors} errors; {remaining} free tests left)", flush=True)
+    return summary

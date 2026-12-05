@@ -60,7 +60,7 @@
           ]
           ++ pkgs.lib.optionals withCloudflare [ pkgs.nodejs_24 pkgs.wrangler ]
           ++ pkgs.lib.optionals withFastly [ rust pkgs.fastly pkgs.viceroy ]
-          ++ pkgs.lib.optionals withImages [ pkgs.libavif pkgs.libwebp pkgs.mozjpeg pkgs.oxipng ]
+          ++ pkgs.lib.optionals withImages [ pkgs.libavif pkgs.libwebp pkgs.mozjpeg pkgs.oxipng pkgs.ssimulacra2 ]
           ++ pkgs.lib.optionals withGlobalping [ pkgs.globalping-cli ]
           ++ extraPackages;
 

@@ -8,7 +8,7 @@ No frontend runtime framework is included or required. Every tool operates at bu
 
 - **Nix packaging (`flake.nix`, `packages/`)**
   - Pinned Nix derivations for **ECT** (`0.9.5`, with GCC 15 unaligned-read patch) and **Zenzop** (`0.4.2`, enhanced Zopfli).
-  - `lib.mkWebsiteShell`: deterministic devShell builder with Python (`fonttools`, `brotli`, `uharfbuzz`, `playwright`, `pillow`, `zstandard`), `minify`, `brotli`, `zstd`, `ect`, `zenzop`, Playwright browsers + software EGL for CI WebKit, and optional Cloudflare, Fastly, image-encoding (`libavif`, `libwebp`, `mozjpeg`, `oxipng`), and `globalping-cli` tooling.
+  - `lib.mkWebsiteShell`: deterministic devShell builder with Python (`fonttools`, `brotli`, `uharfbuzz`, `playwright`, `pillow`, `zstandard`), `minify`, `brotli`, `zstd`, `ect`, `zenzop`, Playwright browsers + software EGL for CI WebKit, and optional Cloudflare, Fastly, image-encoding (`libavif`, `libwebp`, `mozjpeg`, `oxipng`, `ssimulacra2`), and `globalping-cli` tooling.
 - **Python optimization toolkit (`py/siteopt/`)**
   - `minify.py`: HTML, CSS, JS, JSON, and SVG minification via `tdewolff/minify`.
   - `compress.py`: Lossless verified **Ultra Zstandard (`zstd --ultra -22 --no-check`, enabled by default)**, Brotli (`q=11`), and best-of ECT/Zenzop Gzip (normalized `mtime=0`, no `FNAME`).
@@ -23,9 +23,11 @@ No frontend runtime framework is included or required. Every tool operates at bu
     - Every candidate is verified against decoded outlines/metrics and HarfBuzz shaping across all observed text runs with `kern=auto/0/1`.
     - Zero-CLS CSS fallback font metric override calculator (`compute_fallback_metrics`).
   - `assets.py`: SHA-256 content deduplication, content-hashed asset storage, and pre-compressed `manifest.json` generation.
-  - `images.py`: Responsive AVIF/WebP/MozJPEG pipeline preserving sRGB color accuracy (converting embedded ICC profiles before stripping EXIF) with SHA-256 caching and dominant-color placeholders.
+  - `images.py`: Responsive AVIF/WebP/MozJPEG pipeline preserving sRGB color accuracy (converting embedded ICC profiles before stripping EXIF), optional per-width **SSIMULACRA2** perceptual quality binary-search targeting, output-byte SHA-256 content-hashed filenames (safe for `immutable` caching across re-encodes), fallback JPEG width capping, disk caching, and dominant-color placeholders.
   - `verify.py`: 3-engine (Chromium, Firefox, WebKit) pixel-diff + canvas shaping verification over HTTP, plus live/local RFC 9110 HTTP content-negotiation smoke testing.
-  - `bench.py`: Quota-guarded paired multi-round Globalping runner, statistical analyzer (p50/p90/p95/max JSON + CSV), and automated Playwright browser performance benchmarking (TTFB, FCP, LCP, CLS, requests, transfer size).
+  - `bench.py`: Quota-guarded paired multi-round Globalping runner, regional edge-cache warmer (`warm_urls_globalping`), statistical analyzer (p50/p90/p95/max JSON + CSV), and automated Playwright browser performance benchmarking (TTFB, FCP, LCP, CLS, requests, transfer size).
+- **Progressive web runtime (`web/`)**
+  - `web/instant-nav.js`: Zero-dependency progressive-enhancement instant router (~1.5 KiB minified) with deferred HTML-fragment bundle loading, **on-hover / `focusin` / `pointerdown` next-page responsive `<picture>` image preloading**, and **delayed staggered below-the-fold lazy-image warming** (respecting `saveData` and cancelling on navigation).
 - **Edge handlers (`edge/`)**
   - `edge/cloudflare/handler.js`, `cached.js`, `build.py`, `local.mjs`: Native ES-module Cloudflare Worker handlers for both single-page embedded bundles and multi-route pre-compressed static sites with RFC 9110 `Accept-Encoding` (`zstd`, `br`, `gzip`, `identity`), weak `If-None-Match` ETags, `HEAD`, `304`, `404`, `405`, `406`, and direct Workerd verification.
   - `edge/fastly/protocol.rs` & `edge/fastly-vcl/build.py`: Reusable Fastly Compute Rust negotiation module and synthetic VCL generator.
