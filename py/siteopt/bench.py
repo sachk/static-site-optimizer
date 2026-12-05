@@ -13,6 +13,7 @@ import re
 import statistics
 import subprocess
 import time
+from urllib.parse import urlsplit
 
 METRICS = ("total", "dns", "tcp", "tls", "firstByte", "download")
 DEFAULT_ENCODING = "gzip, deflate, br, zstd"
