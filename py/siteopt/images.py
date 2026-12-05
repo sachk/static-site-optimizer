@@ -106,6 +106,7 @@ def process_image(
     *,
     cache_dir: Path | None = None,
     widths: tuple[int, ...] = (400, 800, 1200, 1800),
+    max_width: int | None = None,
     formats: tuple[str, ...] = ("avif", "webp", "jpg"),
     avif_quality: int = 74,
     webp_quality: int = 84,
@@ -115,7 +116,7 @@ def process_image(
 ) -> dict:
     """Generate content-hashed responsive variants for one image, with caching."""
     src_hash = _sha256_file(source)[:12]
-    key = f"{src_hash}-w{'_'.join(map(str, widths))}-a{avif_quality}-p{webp_quality}-j{jpeg_quality}"
+    key = f"{src_hash}-w{'_'.join(map(str, widths))}-m{max_width}-a{avif_quality}-p{webp_quality}-j{jpeg_quality}"
     out_dir.mkdir(parents=True, exist_ok=True)
     if cache_dir is not None:
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -141,7 +142,8 @@ def process_image(
         orig_w, orig_h = img.size
         dominant = _dominant_hex(img)
 
-        target_widths = sorted({w for w in widths if w < orig_w} | {orig_w})
+        cap = min(orig_w, max_width) if max_width else orig_w
+        target_widths = sorted({w for w in widths if w < cap} | {cap})
         variants: dict[str, list[dict]] = {fmt: [] for fmt in formats}
 
         work_dir = cache_dir if cache_dir is not None else out_dir

@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import mimetypes
+import os
 from pathlib import Path
 
 from .compress import compress_representations
@@ -94,18 +96,19 @@ def build_compressed_manifest(
     gzip_iterations: int = 1000,
     min_compress_bytes: int = 256,
     immutable_prefixes: tuple[str, ...] = ("/assets/", "/img/", "/fonts/"),
+    workers: int | None = None,
 ) -> dict:
-    """Pre-compress all compressible files under dist_dir and emit manifest.json.
+    """Pre-compress all compressible files under dist_dir in parallel and emit manifest.json.
 
     Writes `.br`, `.gz` (and optional `.zst`) sidecars when strictly smaller than
     identity, and records exact SHA-256 ETags and Cache-Control policies per route.
     """
-    entries: dict[str, dict] = {}
-    for file_path in sorted(dist_dir.rglob("*")):
-        if not file_path.is_file():
-            continue
-        if file_path.suffix in (".br", ".gz", ".zst") or file_path.name == "manifest.json":
-            continue
+    files = [
+        p for p in sorted(dist_dir.rglob("*"))
+        if p.is_file() and p.suffix not in (".br", ".gz", ".zst") and p.name != "manifest.json"
+    ]
+
+    def process_one(file_path: Path) -> tuple[str, dict]:
         rel = "/" + file_path.relative_to(dist_dir).as_posix()
         payload = file_path.read_bytes()
         ctype = content_type_for(file_path)
@@ -144,7 +147,13 @@ def build_compressed_manifest(
                         "bytes": len(reps[enc]),
                         "etag": f'"sha256-{sha256_bytes(reps[enc])}"',
                     }
-        entries[rel] = entry
+        return rel, entry
+
+    max_workers = workers or min(os.cpu_count() or 4, 12)
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        results = list(pool.map(process_one, files))
+
+    entries = dict(sorted(results))
     manifest = {"schemaVersion": 1, "routes": entries}
     (dist_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
