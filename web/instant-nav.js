@@ -112,9 +112,31 @@
     activeHover = null;
   };
 
+  // Resolve which candidate URL in srcset the browser will pick for current viewport & DPR.
+  const pickSrc = (srcset, sizes, fallback) => {
+    if (!srcset) return fallback;
+    const cands = srcset.split(',').map(s => {
+      const [u, d] = s.trim().split(/\s+/);
+      return { u, w: parseFloat(d) || 0 };
+    }).filter(c => c.u).sort((a, b) => a.w - b.w);
+    if (!cands.length) return fallback;
+    let cssPx = window.innerWidth;
+    if (sizes) {
+      for (const part of sizes.split(',')) {
+        const m = part.trim().match(/^(?:\(([^)]+)\)\s+)?([\d.]+)(vw|px)$/);
+        if (!m) continue;
+        if (m[1] && !matchMedia(`(${m[1]})`).matches) continue;
+        cssPx = m[3] === 'vw' ? (parseFloat(m[2]) / 100) * window.innerWidth : parseFloat(m[2]);
+        break;
+      }
+    }
+    const need = cssPx * (window.devicePixelRatio || 1);
+    return (cands.find(c => c.w >= need) || cands[cands.length - 1]).u;
+  };
+
   // Preload immediately visible responsive images from target page's cached HTML fragment
-  // using real Image() instances (respects sizes + DPR, decodes into image cache, and
-  // aborts in-flight downloads cleanly if the pointer leaves the link).
+  // via AbortController + fetch() so pointerout genuinely cancels in-flight HTTP/2 requests,
+  // while completed immutable responses populate the browser HTTP cache for 0-fetch paint.
   const preloadPageImages = (path, cancellable) => {
     if (isConstrainedNetwork()) return;
     if (!pages) { loadBundle(); return; }
@@ -132,7 +154,7 @@
     const tpl = document.createElement('template');
     tpl.innerHTML = html;
     const pics = tpl.content.querySelectorAll('picture');
-    const inflight = [];
+    const urls = [];
     let count = 0;
 
     for (const pic of pics) {
@@ -141,53 +163,46 @@
         || pic.querySelector('source[type="image/avif"]')
         || pic.querySelector('source[type="image/webp"]');
       const imEl = pic.querySelector('img');
-      const srcset = src?.getAttribute('srcset') || imEl?.getAttribute('srcset') || '';
-      const sizes = src?.getAttribute('sizes') || imEl?.getAttribute('sizes') || '';
-      const fallbackSrc = imEl?.getAttribute('src') || '';
-      const key = srcset || fallbackSrc;
-      if (!key) continue;
+      const url = pickSrc(
+        src?.getAttribute('srcset') || imEl?.getAttribute('srcset') || '',
+        src?.getAttribute('sizes') || imEl?.getAttribute('sizes') || '',
+        imEl?.getAttribute('src') || ''
+      );
+      if (!url) continue;
       count++;
-      if (doneKeys.has(key)) continue;
-
-      const pre = new Image();
-      pre.decoding = 'async';
-      const entry = { img: pre, key, done: false };
-      const finish = ok => {
-        if (entry.done) return;
-        entry.done = true;
-        if (ok) doneKeys.add(key);
-        if (inflight.every(x => x.done)) {
-          donePaths.add(path);
-          if (activeHover && activeHover.path === path) activeHover = null;
-        }
-      };
-      pre.addEventListener('load', () => finish(true), { once: true });
-      pre.addEventListener('error', () => finish(false), { once: true });
-      if (srcset) {
-        if (sizes) pre.sizes = sizes;
-        pre.srcset = srcset;
-      } else {
-        pre.src = fallbackSrc;
-      }
-      inflight.push(entry);
+      if (!doneKeys.has(url)) urls.push(url);
     }
 
-    if (!inflight.length) {
+    if (!urls.length) {
       donePaths.add(path);
       return;
+    }
+
+    const ac = new AbortController();
+    let remaining = urls.length;
+    let aborted = false;
+
+    for (const url of urls) {
+      fetch(url, { signal: ac.signal, credentials: 'same-origin' })
+        .then(r => (r.ok ? r.arrayBuffer() : null))
+        .then(buf => {
+          if (buf) doneKeys.add(url);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (--remaining <= 0 && !aborted) {
+            donePaths.add(path);
+            if (activeHover && activeHover.path === path) activeHover = null;
+          }
+        });
     }
 
     if (cancellable) {
       activeHover = {
         path,
         cancel() {
-          for (const x of inflight) {
-            if (!x.done && !x.img.complete) {
-              x.done = true;
-              x.img.srcset = '';
-              x.img.src = '';
-            }
-          }
+          aborted = true;
+          ac.abort();
         },
       };
     }
