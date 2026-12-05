@@ -35,12 +35,15 @@ class CompressAndAssetsTests(unittest.TestCase):
             u2 = store.put("app-copy", ".js", b"console.log('hello');\n" * 40)
             self.assertEqual(u1, u2)
             (dist / "index.html").write_text("<!doctype html><title>Test</title>" + ("<p>Hi</p>" * 40))
-            manifest = build_compressed_manifest(dist, gzip_iterations=10, include_zstd=True)
+            manifest = build_compressed_manifest(dist, gzip_iterations=10)
             self.assertIn("/index.html", manifest["routes"])
             reps = manifest["routes"]["/index.html"]["representations"]
             self.assertIn("br", reps)
             self.assertIn("gzip", reps)
             self.assertIn("zstd", reps)
+            pref = manifest["routes"]["/index.html"]["preference"]
+            self.assertEqual(pref[-1], "identity")
+            self.assertEqual(set(pref[:-1]), {"br", "gzip", "zstd"})
             self.assertTrue(manifest["routes"][u1]["immutable"])
             self.assertFalse(manifest["routes"]["/index.html"]["immutable"])
 

@@ -137,6 +137,7 @@ export function serveStatic(request, routes, options = {}) {
   if (!route) return emptyError(404);
   return serveRepresentation(request, route.representations, {
     ...options,
+    preference: route.preference ?? options.preference,
     contentType: route.contentType,
     cacheControl: route.cacheControl ?? options.cacheControl ?? defaultCacheControl,
     extraHeaders: { ...(options.extraHeaders ?? {}), ...(route.extraHeaders ?? {}) },

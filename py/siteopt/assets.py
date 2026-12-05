@@ -92,7 +92,8 @@ def build_compressed_manifest(
     dist_dir: Path,
     *,
     work: Path | None = None,
-    include_zstd: bool = False,
+    include_zstd: bool = True,
+    prefer_encoding: str = "smallest",
     gzip_iterations: int = 1000,
     min_compress_bytes: int = 256,
     immutable_prefixes: tuple[str, ...] = ("/assets/", "/img/", "/fonts/"),
@@ -100,8 +101,10 @@ def build_compressed_manifest(
 ) -> dict:
     """Pre-compress all compressible files under dist_dir in parallel and emit manifest.json.
 
-    Writes `.br`, `.gz` (and optional `.zst`) sidecars when strictly smaller than
-    identity, and records exact SHA-256 ETags and Cache-Control policies per route.
+    Ultra Zstandard (`zstd --ultra -22 --no-check`), Brotli q11, and ECT/Zenzop Gzip
+    are enabled by default. Per-route `preference` defaults to `smallest` (picking
+    whichever of zstd/br/gzip is smallest for each route when the client accepts it),
+    or explicit `"zstd"` / `"br"`.
     """
     files = [
         p for p in sorted(dist_dir.rglob("*"))
@@ -138,7 +141,7 @@ def build_compressed_manifest(
                 include_zstd=include_zstd,
                 gzip_iterations=gzip_iterations,
             )
-            for enc, suffix in (("br", ".br"), ("gzip", ".gz"), ("zstd", ".zst")):
+            for enc, suffix in (("zstd", ".zst"), ("br", ".br"), ("gzip", ".gz")):
                 if enc in reps and len(reps[enc]) < len(payload):
                     sidecar = file_path.with_name(file_path.name + suffix)
                     sidecar.write_bytes(reps[enc])
@@ -147,6 +150,14 @@ def build_compressed_manifest(
                         "bytes": len(reps[enc]),
                         "etag": f'"sha256-{sha256_bytes(reps[enc])}"',
                     }
+            avail = [e for e in ("zstd", "br", "gzip") if e in entry["representations"]]
+            if prefer_encoding == "smallest":
+                order = sorted(avail, key=lambda e: (entry["representations"][e]["bytes"], ("zstd", "br", "gzip").index(e)))
+            elif prefer_encoding == "zstd":
+                order = [e for e in ("zstd", "br", "gzip") if e in avail]
+            else:
+                order = [e for e in ("br", "zstd", "gzip") if e in avail]
+            entry["preference"] = order + ["identity"]
         return rel, entry
 
     max_workers = workers or min(os.cpu_count() or 4, 12)

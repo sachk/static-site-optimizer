@@ -11,7 +11,7 @@ No frontend runtime framework is included or required. Every tool operates at bu
   - `lib.mkWebsiteShell`: deterministic devShell builder with Python (`fonttools`, `brotli`, `uharfbuzz`, `playwright`, `pillow`, `zstandard`), `minify`, `brotli`, `zstd`, `ect`, `zenzop`, Playwright browsers + software EGL for CI WebKit, and optional Cloudflare, Fastly, image-encoding (`libavif`, `libwebp`, `mozjpeg`, `oxipng`), and `globalping-cli` tooling.
 - **Python optimization toolkit (`py/siteopt/`)**
   - `minify.py`: HTML, CSS, JS, JSON, and SVG minification via `tdewolff/minify`.
-  - `compress.py`: Lossless verified Brotli (`q=11`), best-of ECT/Zenzop Gzip (normalized `mtime=0`, no `FNAME`), and optional ultra Zstandard (`-22`).
+  - `compress.py`: Lossless verified **Ultra Zstandard (`zstd --ultra -22 --no-check`, enabled by default)**, Brotli (`q=11`), and best-of ECT/Zenzop Gzip (normalized `mtime=0`, no `FNAME`).
   - `characters.js` & `fonts.py`: Automated headless-DOM character and shaping-run extraction plus verified lossless WOFF2 optimization:
     - Subsetting via `fontTools` (TrueType `glyf`, CFF/CFF2 subroutinized vs desubroutinized).
     - Conservative site/page-scoped `GPOS` PairPos pruning (explicit, class, and `fontTools.otlLib.optimize.gpos.compact`) and redundant `ScriptList` collapsing to `DFLT`.

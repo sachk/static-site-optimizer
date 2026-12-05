@@ -75,10 +75,16 @@ def build_multi_route(dist_dir: Path, out_dir: Path, handler_import: str,
             (bins_dir / bin_name).write_bytes(data)
             imports.append(f'import {var_name} from "./bins/{bin_name}";\n')
             rep_entries.append(f"{json.dumps(enc)}: {{ bytes: {var_name}, etag: {json.dumps(rep['etag'])} }}")
+        pref_line = (
+            f"    preference: {json.dumps(entry['preference'])},\n"
+            if entry.get("preference")
+            else ""
+        )
         route_obj = (
             f"  {json.dumps(route_path)}: {{\n"
             f"    contentType: {json.dumps(entry['contentType'])},\n"
             f"    cacheControl: {json.dumps(entry['cacheControl'])},\n"
+            f"{pref_line}"
             f"    representations: {{ {', '.join(rep_entries)} }},\n"
             f"  }},\n"
         )

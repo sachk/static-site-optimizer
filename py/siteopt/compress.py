@@ -96,40 +96,42 @@ def compress_gzip(payload: bytes, work: Path | None = None, *,
     return candidates[winner], winner, {k: len(v) for k, v in candidates.items()}
 
 
-def compress_zstd(payload: bytes, *, level: int = 22) -> bytes:
-    """Compress payload with ultra Zstandard and verify exact round-trip."""
-    if zstandard is not None:
-        cctx = zstandard.ZstdCompressor(level=level)
-        data = cctx.compress(payload)
+def compress_zstd(payload: bytes, *, level: int = 22, long_distance: bool = True) -> bytes:
+    """Compress payload with ultra Zstandard (--ultra -22 --no-check) and verify round-trip."""
+    cmd = ["zstd", "--ultra", f"-{level}", "--no-check", f"--stream-size={len(payload)}"]
+    if long_distance and len(payload) > 128 * 1024:
+        cmd.append("--long=27")
+    cmd.append("-c")
+    try:
+        result = subprocess.run(cmd, input=payload, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        data = result.stdout
+        if zstandard is not None:
+            if zstandard.ZstdDecompressor().decompress(data) != payload:
+                raise ValueError("zstd round-trip verification failed")
+        else:
+            check = subprocess.run(["zstd", "-d", "-c"], input=data, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            if check.stdout != payload:
+                raise ValueError("zstd CLI round-trip verification failed")
+        return data
+    except FileNotFoundError:
+        if zstandard is None:
+            raise
+        params = zstandard.ZstdCompressionParameters.from_level(level, write_checksum=False)
+        data = zstandard.ZstdCompressor(compression_params=params).compress(payload)
         if zstandard.ZstdDecompressor().decompress(data) != payload:
             raise ValueError("zstd round-trip verification failed")
         return data
-    result = subprocess.run(
-        ["zstd", "--ultra", f"-{level}", "--no-check", "-c"],
-        input=payload,
-        check=True,
-        stdout=subprocess.PIPE,
-    )
-    check = subprocess.run(
-        ["zstd", "-d", "-c"],
-        input=result.stdout,
-        check=True,
-        stdout=subprocess.PIPE,
-    )
-    if check.stdout != payload:
-        raise ValueError("zstd CLI round-trip verification failed")
-    return result.stdout
 
 
 def compress_representations(
     payload: bytes,
     *,
     work: Path | None = None,
-    include_zstd: bool = False,
+    include_zstd: bool = True,
     gzip_iterations: int = 1000,
     search_brotli_modes: bool = False,
 ) -> tuple[dict[str, bytes], dict]:
-    """Produce verified identity, br, gzip (and optional zstd) byte representations."""
+    """Produce verified identity, br, zstd (ultra -22, on by default), and gzip representations."""
     br_bytes = compress_brotli(payload, search_modes=search_brotli_modes)
     gz_bytes, gz_winner, gz_sizes = compress_gzip(
         payload, work=work, iterations=gzip_iterations

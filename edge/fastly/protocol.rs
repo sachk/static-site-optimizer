@@ -3,6 +3,7 @@
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoding {
+    Zstd,
     Br,
     Gzip,
     Identity,
@@ -31,13 +32,16 @@ fn quality(value: &str) -> Option<u16> {
 
 // Accept repeated field lines without joining/allocating. Duplicate codings take
 // the most restrictive value, so an explicit refusal is never overridden.
-pub fn negotiate<'a>(headers: impl Iterator<Item = &'a str>) -> Option<Encoding> {
-    let mut values: [Option<u16>; 4] = [None; 4];
+pub fn negotiate_with<'a>(
+    headers: impl Iterator<Item = &'a str>,
+    preference: &[Encoding],
+) -> Option<Encoding> {
+    let mut values: [Option<u16>; 5] = [None; 5];
     for header in headers {
         for item in header.split(',') {
             let mut parts = item.split(';');
             let coding = parts.next().unwrap_or("").trim();
-            let Some(index) = ["br", "gzip", "identity", "*"]
+            let Some(index) = ["zstd", "br", "gzip", "identity", "*"]
                 .iter()
                 .position(|name| coding.eq_ignore_ascii_case(name))
             else {
@@ -58,24 +62,27 @@ pub fn negotiate<'a>(headers: impl Iterator<Item = &'a str>) -> Option<Encoding>
             values[index] = Some(values[index].map_or(q, |previous| previous.min(q)));
         }
     }
-    let wildcard = values[3].unwrap_or(0);
-    let qualities = [
-        values[0].unwrap_or(wildcard),
-        values[1].unwrap_or(wildcard),
-        values[2].unwrap_or(if values[3] == Some(0) { 0 } else { 1000 }),
-    ];
+    let wildcard = values[4].unwrap_or(0);
+    let score_for = |enc: Encoding| match enc {
+        Encoding::Zstd => values[0].unwrap_or(wildcard),
+        Encoding::Br => values[1].unwrap_or(wildcard),
+        Encoding::Gzip => values[2].unwrap_or(wildcard),
+        Encoding::Identity => values[3].unwrap_or(if values[4] == Some(0) { 0 } else { 1000 }),
+    };
     let mut best = None;
     let mut best_quality = 0;
-    for (encoding, q) in [Encoding::Br, Encoding::Gzip, Encoding::Identity]
-        .into_iter()
-        .zip(qualities)
-    {
+    for &encoding in preference {
+        let q = score_for(encoding);
         if q > best_quality {
             best = Some(encoding);
             best_quality = q;
         }
     }
     best
+}
+
+pub fn negotiate<'a>(headers: impl Iterator<Item = &'a str>) -> Option<Encoding> {
+    negotiate_with(headers, &[Encoding::Zstd, Encoding::Br, Encoding::Gzip, Encoding::Identity])
 }
 
 pub fn not_modified(header: &str, etag: &str) -> bool {
@@ -120,12 +127,14 @@ mod tests {
         for (header, expected) in [
             ("", Some(Identity)),
             ("gzip, br", Some(Br)),
+            ("gzip, br, zstd", Some(Zstd)),
+            ("zstd;q=0, gzip, br", Some(Br)),
             ("br;q=0, gzip", Some(Gzip)),
             ("br;q=0.5, gzip;q=0.8, identity;q=0.1", Some(Gzip)),
             ("*;q=0", None),
             ("*;q=0, identity;q=0.3", Some(Identity)),
-            ("*;q=1, br;q=0", Some(Gzip)),
-            ("zstd, identity;q=0", None),
+            ("*;q=1, zstd;q=0, br;q=0", Some(Gzip)),
+            ("zstd, identity;q=0", Some(Zstd)),
             ("gzip;q=0.5", Some(Identity)),
             ("br;q=0, br;q=1, identity;q=0", None),
             ("br;q=1.001, identity;q=0", None),
