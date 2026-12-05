@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Reusable progressive-enhancement instant router + on-hover/pointerdown next-page
-// responsive image preloader + delayed below-the-fold lazy-image warmer.
+// Reusable progressive-enhancement instant router + 0ms hover/pointerdown next-page
+// responsive image preloader (with cancel-on-leave) + delayed lazy-image warmer.
 //
 // Expects <html data-bundle="/assets/site-bundle.<hash>.json"> and <main id="page">.
 // Bundle format: { v: 1, pages: { "/path": [title, navActiveHref, kind, mainHtml] } }
@@ -17,12 +17,12 @@
 
   let pages = null;
   let fetching = false;
-  let hoverTimer = 0;
   let warmGen = 0;
   let warmTimer = 0;
+  let activeHover = null; // { path, imgs: Image[], cancel() }
   const scrollMap = new Map();
-  const preloadedPaths = new Set();
-  const preloadedUrls = new Set();
+  const donePaths = new Set();
+  const doneKeys = new Set();
 
   const isConstrainedNetwork = () => {
     const c = navigator.connection;
@@ -34,10 +34,15 @@
     return p.length > 1 && p.endsWith('/') ? p.slice(0, -1) : p;
   };
 
+  // Detect preferred modern format from already-painted <picture> on the page.
+  const preferredMime = () => {
+    const cur = pageEl.querySelector('img')?.currentSrc || '';
+    if (cur.endsWith('.webp')) return 'image/webp';
+    if (cur.endsWith('.jpg') || cur.endsWith('.jpeg')) return '';
+    return 'image/avif';
+  };
+
   // Delayed staggered preloading of below-the-fold loading="lazy" images on long pages.
-  // Promotes lazy <img> elements inside <picture> to loading="eager" in small batches
-  // after initial paint/idle so the browser fetches the exact DPR/AVIF/WebP variant
-  // without competing with LCP, hover preloads, or cancelling on route change.
   const scheduleLazyWarm = (delayMs = cfg.lazyWarmDelayMs ?? 550) => {
     clearTimeout(warmTimer);
     const gen = ++warmGen;
@@ -101,46 +106,94 @@
   if (document.readyState === 'complete') onInitialReady();
   else window.addEventListener('load', onInitialReady, { once: true });
 
-  // Preload the first N responsive hero images from the target page's cached HTML fragment.
-  // Uses <link rel="preload" as="image" imagesrcset imagesizes> so the browser fetches
-  // the exact DPR/viewport AVIF/WebP variant it will paint on navigation.
-  const preloadPageImages = path => {
-    if (!pages || !pages[path] || preloadedPaths.has(path) || isConstrainedNetwork()) return;
-    preloadedPaths.add(path);
+  const cancelHoverPreload = () => {
+    if (!activeHover) return;
+    activeHover.cancel();
+    activeHover = null;
+  };
+
+  // Preload immediately visible responsive images from target page's cached HTML fragment
+  // using real Image() instances (respects sizes + DPR, decodes into image cache, and
+  // aborts in-flight downloads cleanly if the pointer leaves the link).
+  const preloadPageImages = (path, cancellable) => {
+    if (isConstrainedNetwork()) return;
+    if (!pages) { loadBundle(); return; }
+    if (!pages[path] || donePaths.has(path)) return;
+    if (cancellable && activeHover && activeHover.path === path) return;
+    if (cancellable) cancelHoverPreload();
+
     const [, , kind, html] = pages[path];
     const limit = cfg.preloadCount
       ? cfg.preloadCount(path, kind)
-      : (kind === 'stockroom' || kind === 'gallery' || kind === 'mosaic' ? 6 : 2);
+      : (kind === 'index' || kind === 'stockroom' || kind === 'gallery' ? 8 : 2);
     if (limit <= 0) return;
+
+    const mime = preferredMime();
     const tpl = document.createElement('template');
     tpl.innerHTML = html;
     const pics = tpl.content.querySelectorAll('picture');
+    const inflight = [];
     let count = 0;
+
     for (const pic of pics) {
       if (count >= limit) break;
-      const src = pic.querySelector('source[type="image/avif"]') || pic.querySelector('source[type="image/webp"]');
-      const img = pic.querySelector('img');
-      const srcset = src?.getAttribute('srcset') || img?.getAttribute('srcset');
-      const sizes = src?.getAttribute('sizes') || img?.getAttribute('sizes') || '';
-      const href = img?.getAttribute('src') || '';
-      const key = srcset || href;
-      if (!key || preloadedUrls.has(key)) continue;
-      preloadedUrls.add(key);
-      const link = document.createElement('link');
-      link.rel = 'preload';
-      link.as = 'image';
-      if (srcset) {
-        link.setAttribute('imagesrcset', srcset);
-        if (sizes) link.setAttribute('imagesizes', sizes);
-      } else {
-        link.href = href;
-      }
-      document.head.appendChild(link);
+      const src = (mime && pic.querySelector(`source[type="${mime}"]`))
+        || pic.querySelector('source[type="image/avif"]')
+        || pic.querySelector('source[type="image/webp"]');
+      const imEl = pic.querySelector('img');
+      const srcset = src?.getAttribute('srcset') || imEl?.getAttribute('srcset') || '';
+      const sizes = src?.getAttribute('sizes') || imEl?.getAttribute('sizes') || '';
+      const fallbackSrc = imEl?.getAttribute('src') || '';
+      const key = srcset || fallbackSrc;
+      if (!key) continue;
       count++;
+      if (doneKeys.has(key)) continue;
+
+      const pre = new Image();
+      pre.decoding = 'async';
+      const entry = { img: pre, key, done: false };
+      const finish = ok => {
+        if (entry.done) return;
+        entry.done = true;
+        if (ok) doneKeys.add(key);
+        if (inflight.every(x => x.done)) {
+          donePaths.add(path);
+          if (activeHover && activeHover.path === path) activeHover = null;
+        }
+      };
+      pre.addEventListener('load', () => finish(true), { once: true });
+      pre.addEventListener('error', () => finish(false), { once: true });
+      if (srcset) {
+        if (sizes) pre.sizes = sizes;
+        pre.srcset = srcset;
+      } else {
+        pre.src = fallbackSrc;
+      }
+      inflight.push(entry);
+    }
+
+    if (!inflight.length) {
+      donePaths.add(path);
+      return;
+    }
+
+    if (cancellable) {
+      activeHover = {
+        path,
+        cancel() {
+          for (const x of inflight) {
+            if (!x.done && !x.img.complete) {
+              x.done = true;
+              x.img.srcset = '';
+              x.img.src = '';
+            }
+          }
+        },
+      };
     }
   };
 
-  const resolveInternalPath = el => {
+  const resolveInternalLink = el => {
     const a = el && el.closest ? el.closest('a[href]') : null;
     if (!a || a.target || a.hasAttribute('download')) return null;
     const href = a.getAttribute('href');
@@ -148,30 +201,41 @@
     try {
       const url = new URL(href, location.href);
       if (url.origin !== location.origin || url.hash) return null;
-      return normPath(url.pathname);
+      return { a, path: normPath(url.pathname) };
     } catch { return null; }
   };
 
-  // Hover intent (40ms) + keyboard focus + immediate pointerdown/touchstart preloading
-  document.addEventListener('pointerenter', e => {
-    const targetPath = resolveInternalPath(e.target);
-    if (!targetPath || targetPath === normPath(location.pathname)) return;
-    clearTimeout(hoverTimer);
-    hoverTimer = setTimeout(() => preloadPageImages(targetPath), 40);
-  }, true);
+  // 0ms hover preload + immediate cancel if pointer leaves the link before completion!
+  document.addEventListener('pointerover', e => {
+    const info = resolveInternalLink(e.target);
+    if (!info || info.path === normPath(location.pathname)) return;
+    if (e.relatedTarget && info.a.contains(e.relatedTarget)) return;
+    preloadPageImages(info.path, true);
+  });
 
-  document.addEventListener('pointerleave', e => {
-    if (e.target && e.target.closest && e.target.closest('a[href]')) clearTimeout(hoverTimer);
-  }, true);
+  document.addEventListener('pointerout', e => {
+    const info = resolveInternalLink(e.target);
+    if (!info) return;
+    if (e.relatedTarget && info.a.contains(e.relatedTarget)) return;
+    if (activeHover && activeHover.path === info.path) cancelHoverPreload();
+  });
 
   document.addEventListener('pointerdown', e => {
-    const targetPath = resolveInternalPath(e.target);
-    if (targetPath && targetPath !== normPath(location.pathname)) preloadPageImages(targetPath);
+    const info = resolveInternalLink(e.target);
+    if (info && info.path !== normPath(location.pathname)) {
+      activeHover = null; // promote any in-flight hover preload to committed
+      preloadPageImages(info.path, false);
+    }
   }, { capture: true, passive: true });
 
   document.addEventListener('focusin', e => {
-    const targetPath = resolveInternalPath(e.target);
-    if (targetPath && targetPath !== normPath(location.pathname)) preloadPageImages(targetPath);
+    const info = resolveInternalLink(e.target);
+    if (info && info.path !== normPath(location.pathname)) preloadPageImages(info.path, true);
+  });
+
+  document.addEventListener('focusout', e => {
+    const info = resolveInternalLink(e.target);
+    if (info && activeHover && activeHover.path === info.path) cancelHoverPreload();
   });
 
   const updateNav = activeHref => {
@@ -182,6 +246,7 @@
   };
 
   const renderPage = (path, entry, push, restoreScroll) => {
+    cancelHoverPreload();
     const [title, navActive, kind, html] = entry;
     const apply = () => {
       document.title = title;
@@ -203,15 +268,15 @@
 
   document.addEventListener('click', e => {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    const targetPath = resolveInternalPath(e.target);
-    if (!targetPath || !pages || !pages[targetPath]) return;
+    const info = resolveInternalLink(e.target);
+    if (!info || !pages || !pages[info.path]) return;
     e.preventDefault();
     scrollMap.set(normPath(location.pathname), window.scrollY);
-    if (targetPath === normPath(location.pathname)) {
+    if (info.path === normPath(location.pathname)) {
       window.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
-    renderPage(targetPath, pages[targetPath], true, false);
+    renderPage(info.path, pages[info.path], true, false);
   });
 
   window.addEventListener('popstate', () => {
