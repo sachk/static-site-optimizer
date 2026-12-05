@@ -87,7 +87,7 @@ def _encode_avif(
     quality: int = 64,
     speed: int = 6,
     target_ssim2: float | None = None,
-    q_min: int = 44,
+    q_min: int = 38,
     q_max: int = 74,
 ) -> tuple[bool, float | None, int]:
     """Encode AVIF either at fixed quality or binary-searching to a target SSIMULACRA2 score."""
